@@ -223,7 +223,7 @@ Resources:
               - { Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !GetAtt BuildLogs.Arn }
               - { Effect: Allow, Action: ["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject"], Resource: !Sub "${Artifacts.Arn}/*" }
               - Effect: Allow
-                Action: ["codebuild:CreateReport", "codebuild:UpdateReport", "codebuild:BatchPutTestCases"]
+                Action: ["codebuild:CreateReportGroup", "codebuild:CreateReport", "codebuild:UpdateReport", "codebuild:BatchPutTestCases"]
                 Resource: !GetAtt UnitReports.Arn
   ImageRole:   # build
     Type: AWS::IAM::Role
