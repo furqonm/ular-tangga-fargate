@@ -73,6 +73,7 @@ Resources:
       TargetGroupAttributes: [{ Key: deregistration_delay.timeout_seconds, Value: "15" }]
   Listener:
     Type: AWS::ElasticLoadBalancingV2::Listener
+    DependsOn: Green   # CodeDeploy may have pointed it there: then it must be deleted before Green
     Properties:
       LoadBalancerArn: !Ref Balancer
       Protocol: HTTP
@@ -80,6 +81,7 @@ Resources:
       DefaultActions: [{ Type: forward, TargetGroupArn: !Ref Blue }]
   TestListener:
     Type: AWS::ElasticLoadBalancingV2::Listener
+    DependsOn: Green   # CodeDeploy may have pointed it there: then it must be deleted before Green
     Properties:
       LoadBalancerArn: !Ref Balancer
       Protocol: HTTP

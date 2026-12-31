@@ -137,7 +137,7 @@ function ReleaseCard() {
   const [busy, setBusy] = useState(false);
   const load = async () => {
     setBusy(true);
-    const end = Date.now() + 5 * 60_000;
+    const end = Date.now() + 10 * 60_000;
     const worker = async () => { while (Date.now() < end) await fetch('/api/load', { cache: 'no-store' }).catch(() => sleep(1000)); };
     await Promise.all([worker(), worker(), worker()]);
     setBusy(false);
@@ -153,7 +153,7 @@ function ReleaseCard() {
         <dt>Zona</dt><dd>{release?.zone ?? '-'}</dd>
         <dt>Commit</dt><dd>{release?.commit ?? '-'}</dd>
       </dl>
-      <button type="button" onClick={() => void load()} disabled={busy}>{busy ? 'Memberi beban...' : 'Beri beban 5 menit'}</button>
+      <button type="button" onClick={() => void load()} disabled={busy}>{busy ? 'Memberi beban...' : 'Beri beban 10 menit'}</button>
     </section>
   );
 }

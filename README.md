@@ -45,12 +45,15 @@ service. Tutup dulu dengan `class-off.ps1`, lalu buka lagi.
 
 ## Skenario demo
 
+Dari push sampai Approval sekitar 5 menit. Deploy sekitar 13 menit: 2 menit menyiapkan task, 5 menit canary, lalu 5 menit versi lama
+masih disimpan untuk rollback. Mulai rilis pertama sebelum peserta datang.
+
 1. **Rilis normal.** Ubah `version` dan `color` di `release.json`, push. Setelah disetujui, versi baru dapat dilihat di port 8080,
    lalu 10% pengunjung mendapatkannya, dan 5 menit kemudian semuanya.
 2. **Unit test gagal.** Di `src/game/data/board.ts`, ubah tangga `3: 14` menjadi `3: 2`. Pipeline berhenti di Quality.
 3. **Celah keamanan.** Di `Dockerfile`, ganti kedua `node:24-alpine` dengan `node:22.12.0-alpine3.20` dan hapus `apk upgrade --no-cache &&`.
    Pipeline berhenti di Security.
 4. **Rollback.** Isi `"broken": true` di `release.json`. Tes dan `/health` tetap lulus, tetapi `/api/info` menjawab error. Buka game di
-   beberapa browser (peserta di kelas cukup): alarm menyala dan CodeDeploy kembali ke versi lama. Sendirian, buka sedikitnya tiga tab yang terlihat.
-5. **Auto scaling.** Klik **Beri beban 5 menit**. Setelah sekitar 3 menit ECS menambah task, sampai 4; kotak **Task** mulai berganti.
+   beberapa browser (peserta di kelas cukup): sekitar 4 menit setelah error pertama alarm menyala dan CodeDeploy kembali ke versi lama. Sendirian, buka sedikitnya tiga tab yang terlihat.
+5. **Auto scaling.** Klik **Beri beban 10 menit**. Setelah sekitar 6 menit ECS menambah task, sampai 4; kotak **Task** mulai berganti.
    Jangan lakukan saat deployment berjalan: CodeDeploy dapat gagal kalau jumlah task berubah di tengahnya.
