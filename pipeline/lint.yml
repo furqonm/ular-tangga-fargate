@@ -1,0 +1,14 @@
+# Stage Quality, first half: style mistakes and types
+version: 0.2
+phases:
+  install:
+    runtime-versions:
+      nodejs: 24
+    commands:
+      - npm ci --no-audit --no-fund
+  build:
+    commands:
+      - npm run lint
+cache:
+  paths:
+    - /root/.npm/**/*

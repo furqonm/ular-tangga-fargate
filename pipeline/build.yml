@@ -1,0 +1,35 @@
+# Stage Build: makes the container, sends it to ECR and writes down exactly which one (sha256) is scanned and deployed
+version: 0.2
+env:
+  shell: bash
+  exported-variables:
+    - IMAGE_URI
+    - IMAGE_TAG
+phases:
+  pre_build:
+    commands:
+      - aws ecr get-login-password | docker login --username AWS --password-stdin "${REPOSITORY_URI%%/*}"
+      - IMAGE_TAG="${CODEBUILD_RESOLVED_SOURCE_VERSION:0:7}-${CODEBUILD_BUILD_NUMBER}"
+  build:
+    commands:
+      - docker build --build-arg APP_COMMIT="${CODEBUILD_RESOLVED_SOURCE_VERSION:0:7}" -t "$REPOSITORY_URI:$IMAGE_TAG" .
+      # Does the container start at all?
+      - docker run -d --name try --read-only -p 8080:8080 "$REPOSITORY_URI:$IMAGE_TAG"
+      - curl -fsS --retry 10 --retry-delay 1 --retry-all-errors http://localhost:8080/health
+      - docker rm -f try
+  post_build:
+    commands:
+      # post_build also runs after a failed build
+      - test "$CODEBUILD_BUILD_SUCCEEDING" = 1
+      - docker push "$REPOSITORY_URI:$IMAGE_TAG"
+      - DIGEST=$(aws ecr describe-images --repository-name "${REPOSITORY_URI#*/}" --image-ids imageTag="$IMAGE_TAG" --query 'imageDetails[0].imageDigest' --output text)
+      - IMAGE_URI="$REPOSITORY_URI@$DIGEST"
+      - printf '{"ImageURI":"%s"}' "$IMAGE_URI" > imageDetail.json
+      - sed -e "s|__EXECUTION_ROLE_ARN__|$EXECUTION_ROLE_ARN|" -e "s|__TASK_ROLE_ARN__|$TASK_ROLE_ARN|" -e "s|__LOG_GROUP__|$APP_LOG_GROUP|" -e "s|__REGION__|$AWS_REGION|" deploy/taskdef.json > taskdef.json
+      - cp deploy/appspec.yaml appspec.yaml
+      - echo "$IMAGE_URI"
+artifacts:
+  files:
+    - imageDetail.json
+    - taskdef.json
+    - appspec.yaml

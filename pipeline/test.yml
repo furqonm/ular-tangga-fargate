@@ -1,0 +1,19 @@
+# Stage Quality, second half: unit tests; the result is shown under Reports in CodeBuild
+version: 0.2
+phases:
+  install:
+    runtime-versions:
+      nodejs: 24
+    commands:
+      - npm ci --no-audit --no-fund
+  build:
+    commands:
+      - npm test -- --reporter=default --reporter=junit --outputFile.junit=reports/unit.xml
+reports:
+  unit:
+    files:
+      - reports/unit.xml
+    file-format: JUNITXML
+cache:
+  paths:
+    - /root/.npm/**/*

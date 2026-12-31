@@ -1,0 +1,414 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Class demo - Ular Tangga on ECS Fargate, CodePipeline with tests, Trivy and CodeDeploy blue/green. Create it before class, delete it after.
+
+Parameters:
+  VpcId: { Type: "AWS::EC2::VPC::Id" }
+  Subnets: { Type: "List<AWS::EC2::Subnet::Id>", Description: Two public subnets in different zones }
+  ConnectionArn: { Type: String, Description: Connection to GitHub (Developer Tools > Connections) }
+  Repository: { Type: String, Description: owner/name on GitHub }
+  Branch: { Type: String, Default: main }
+
+Resources:
+  # ---- What the pipeline makes and keeps ----
+  Images:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Ref AWS::StackName
+      ImageTagMutability: IMMUTABLE
+      EmptyOnDelete: true
+  Artifacts:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption: { ServerSideEncryptionConfiguration: [{ ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 } }] }
+      PublicAccessBlockConfiguration: { BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true }
+      LifecycleConfiguration: { Rules: [{ Status: Enabled, ExpirationInDays: 30 }] }
+
+  # ---- Network: the internet reaches the load balancer only ----
+  BalancerGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Load balancer of the class demo
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: The game }
+        - { IpProtocol: tcp, FromPort: 8080, ToPort: 8080, CidrIp: 0.0.0.0/0, Description: The new version during a deployment }
+  AppGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Tasks of the class demo
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 8080, ToPort: 8080, SourceSecurityGroupId: !Ref BalancerGroup, Description: From the load balancer }
+  Balancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Type: application
+      Scheme: internet-facing
+      Subnets: !Ref Subnets
+      SecurityGroups: [!Ref BalancerGroup]
+      LoadBalancerAttributes: [{ Key: routing.http.drop_invalid_header_fields.enabled, Value: "true" }]
+  Blue:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref VpcId
+      TargetType: ip
+      Protocol: HTTP
+      Port: 8080
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 10
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      TargetGroupAttributes: [{ Key: deregistration_delay.timeout_seconds, Value: "15" }]
+  Green:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref VpcId
+      TargetType: ip
+      Protocol: HTTP
+      Port: 8080
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 10
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      TargetGroupAttributes: [{ Key: deregistration_delay.timeout_seconds, Value: "15" }]
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Balancer
+      Protocol: HTTP
+      Port: 80
+      DefaultActions: [{ Type: forward, TargetGroupArn: !Ref Blue }]
+  TestListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Balancer
+      Protocol: HTTP
+      Port: 8080
+      DefaultActions: [{ Type: forward, TargetGroupArn: !Ref Blue }]
+
+  # ---- ECS on Fargate ----
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties: { ClusterName: !Ref AWS::StackName }
+  AppLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: !Sub "/ecs/${AWS::StackName}", RetentionInDays: 7 }
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{ Effect: Allow, Principal: { Service: ecs-tasks.amazonaws.com }, Action: "sts:AssumeRole" }]
+      ManagedPolicyArns: [!Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"]
+  TaskRole:   # no permissions: the game calls no AWS service
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{ Effect: Allow, Principal: { Service: ecs-tasks.amazonaws.com }, Action: "sts:AssumeRole" }]
+  FirstTask:   # only until the first run of the pipeline has made the real image
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Ref AWS::StackName
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "256"
+      Memory: "512"
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: app
+          Image: public.ecr.aws/docker/library/node:24-alpine
+          User: node
+          Command: [node, -e, "require('http').createServer((q, s) => s.end('Menunggu deployment pertama dari pipeline')).listen(8080)"]
+          PortMappings: [{ ContainerPort: 8080 }]
+          ReadonlyRootFilesystem: true
+          LinuxParameters: { InitProcessEnabled: true }
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: { awslogs-group: !Ref AppLogs, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: app }
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn: [Listener, TestListener]
+    Properties:
+      ServiceName: !Ref AWS::StackName
+      Cluster: !Ref Cluster
+      LaunchType: FARGATE
+      DesiredCount: 1
+      TaskDefinition: !Ref FirstTask
+      DeploymentController: { Type: CODE_DEPLOY }
+      HealthCheckGracePeriodSeconds: 30
+      LoadBalancers: [{ ContainerName: app, ContainerPort: 8080, TargetGroupArn: !Ref Blue }]
+      # A public address instead of a NAT gateway, which costs more than all the rest; AppGroup lets only the load balancer in
+      NetworkConfiguration: { AwsvpcConfiguration: { AssignPublicIp: ENABLED, Subnets: !Ref Subnets, SecurityGroups: [!Ref AppGroup] } }
+  Scaling:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      ServiceNamespace: ecs
+      ScalableDimension: ecs:service:DesiredCount
+      ResourceId: !Sub "service/${Cluster}/${Service.Name}"
+      MinCapacity: 1
+      MaxCapacity: 4
+  ScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: cpu
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref Scaling
+      TargetTrackingScalingPolicyConfiguration:
+        TargetValue: 50
+        ScaleInCooldown: 120
+        ScaleOutCooldown: 60
+        PredefinedMetricSpecification: { PredefinedMetricType: ECSServiceAverageCPUUtilization }
+
+  # ---- CodeDeploy: 10 % of the visitors for 5 minutes, then everybody; errors = back to the old version ----
+  Errors:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The containers answer with errors (HTTP 5xx); CodeDeploy goes back to the old version
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions: [{ Name: LoadBalancer, Value: !GetAtt Balancer.LoadBalancerFullName }]
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{ Effect: Allow, Principal: { Service: codedeploy.amazonaws.com }, Action: "sts:AssumeRole" }]
+      ManagedPolicyArns: [!Sub "arn:${AWS::Partition}:iam::aws:policy/AWSCodeDeployRoleForECS"]
+  DeployApp:
+    Type: AWS::CodeDeploy::Application
+    Properties: { ApplicationName: !Ref AWS::StackName, ComputePlatform: ECS }
+  DeployGroup:
+    Type: AWS::CodeDeploy::DeploymentGroup
+    Properties:
+      ApplicationName: !Ref DeployApp
+      DeploymentGroupName: !Ref AWS::StackName
+      ServiceRoleArn: !GetAtt DeployRole.Arn
+      DeploymentConfigName: CodeDeployDefault.ECSCanary10Percent5Minutes
+      DeploymentStyle: { DeploymentType: BLUE_GREEN, DeploymentOption: WITH_TRAFFIC_CONTROL }
+      ECSServices: [{ ClusterName: !Ref Cluster, ServiceName: !GetAtt Service.Name }]
+      LoadBalancerInfo:
+        TargetGroupPairInfoList:
+          - ProdTrafficRoute: { ListenerArns: [!Ref Listener] }
+            TestTrafficRoute: { ListenerArns: [!Ref TestListener] }
+            TargetGroups: [{ Name: !GetAtt Blue.TargetGroupName }, { Name: !GetAtt Green.TargetGroupName }]
+      BlueGreenDeploymentConfiguration:
+        DeploymentReadyOption: { ActionOnTimeout: CONTINUE_DEPLOYMENT }
+        TerminateBlueInstancesOnDeploymentSuccess: { Action: TERMINATE, TerminationWaitTimeInMinutes: 5 }
+      AlarmConfiguration: { Enabled: true, Alarms: [{ Name: !Ref Errors }] }
+      AutoRollbackConfiguration: { Enabled: true, Events: [DEPLOYMENT_FAILURE, DEPLOYMENT_STOP_ON_ALARM, DEPLOYMENT_STOP_ON_REQUEST] }
+
+  # ---- CodeBuild: one project per job, each with its own rights where they differ ----
+  BuildLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: !Sub "/aws/codebuild/${AWS::StackName}", RetentionInDays: 7 }
+  CheckRole:   # lint and unit test run code of the packages: no access to the images
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{ Effect: Allow, Principal: { Service: codebuild.amazonaws.com }, Action: "sts:AssumeRole" }]
+      Policies:
+        - PolicyName: check
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - { Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !GetAtt BuildLogs.Arn }
+              - { Effect: Allow, Action: ["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject"], Resource: !Sub "${Artifacts.Arn}/*" }
+              - Effect: Allow
+                Action: ["codebuild:CreateReport", "codebuild:UpdateReport", "codebuild:BatchPutTestCases"]
+                Resource: !GetAtt UnitReports.Arn
+  ImageRole:   # build
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{ Effect: Allow, Principal: { Service: codebuild.amazonaws.com }, Action: "sts:AssumeRole" }]
+      Policies:
+        - PolicyName: image
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - { Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !GetAtt BuildLogs.Arn }
+              - { Effect: Allow, Action: ["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject"], Resource: !Sub "${Artifacts.Arn}/*" }
+              - { Effect: Allow, Action: "ecr:GetAuthorizationToken", Resource: "*" }
+              - Effect: Allow
+                Action: ["ecr:BatchCheckLayerAvailability", "ecr:InitiateLayerUpload", "ecr:UploadLayerPart", "ecr:CompleteLayerUpload", "ecr:PutImage", "ecr:BatchGetImage", "ecr:DescribeImages"]
+                Resource: !GetAtt Images.Arn
+  ScanRole:   # the scanner may read the image, never change it
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{ Effect: Allow, Principal: { Service: codebuild.amazonaws.com }, Action: "sts:AssumeRole" }]
+      Policies:
+        - PolicyName: scan
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - { Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !GetAtt BuildLogs.Arn }
+              - { Effect: Allow, Action: ["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject"], Resource: !Sub "${Artifacts.Arn}/*" }
+              - { Effect: Allow, Action: "ecr:GetAuthorizationToken", Resource: "*" }
+              - { Effect: Allow, Action: ["ecr:BatchCheckLayerAvailability", "ecr:GetDownloadUrlForLayer", "ecr:BatchGetImage"], Resource: !GetAtt Images.Arn }
+  UnitReports:
+    Type: AWS::CodeBuild::ReportGroup
+    Properties:
+      Name: !Sub "${AWS::StackName}-test-unit"   # <project>-<name in pipeline/test.yml>
+      Type: TEST
+      DeleteReports: true
+      ExportConfig: { ExportConfigType: NO_EXPORT }
+  LintProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub "${AWS::StackName}-lint"
+      ServiceRole: !GetAtt CheckRole.Arn
+      Source: { Type: CODEPIPELINE, BuildSpec: pipeline/lint.yml }
+      Artifacts: { Type: CODEPIPELINE }
+      Environment: { Type: LINUX_CONTAINER, ComputeType: BUILD_GENERAL1_SMALL, Image: "aws/codebuild/amazonlinux-x86_64-standard:5.0" }
+      Cache: { Type: LOCAL, Modes: [LOCAL_CUSTOM_CACHE] }
+      LogsConfig: { CloudWatchLogs: { Status: ENABLED, GroupName: !Ref BuildLogs } }
+      TimeoutInMinutes: 10
+  TestProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub "${AWS::StackName}-test"
+      ServiceRole: !GetAtt CheckRole.Arn
+      Source: { Type: CODEPIPELINE, BuildSpec: pipeline/test.yml }
+      Artifacts: { Type: CODEPIPELINE }
+      Environment: { Type: LINUX_CONTAINER, ComputeType: BUILD_GENERAL1_SMALL, Image: "aws/codebuild/amazonlinux-x86_64-standard:5.0" }
+      Cache: { Type: LOCAL, Modes: [LOCAL_CUSTOM_CACHE] }
+      LogsConfig: { CloudWatchLogs: { Status: ENABLED, GroupName: !Ref BuildLogs } }
+      TimeoutInMinutes: 10
+  BuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub "${AWS::StackName}-build"
+      ServiceRole: !GetAtt ImageRole.Arn
+      Source: { Type: CODEPIPELINE, BuildSpec: pipeline/build.yml }
+      Artifacts: { Type: CODEPIPELINE }
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux-x86_64-standard:5.0
+        PrivilegedMode: true   # docker build needs it
+        EnvironmentVariables:
+          - { Name: REPOSITORY_URI, Value: !GetAtt Images.RepositoryUri }
+          - { Name: EXECUTION_ROLE_ARN, Value: !GetAtt ExecutionRole.Arn }
+          - { Name: TASK_ROLE_ARN, Value: !GetAtt TaskRole.Arn }
+          - { Name: APP_LOG_GROUP, Value: !Ref AppLogs }
+      LogsConfig: { CloudWatchLogs: { Status: ENABLED, GroupName: !Ref BuildLogs } }
+      TimeoutInMinutes: 15
+  ScanProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub "${AWS::StackName}-trivy"
+      ServiceRole: !GetAtt ScanRole.Arn
+      Source: { Type: CODEPIPELINE, BuildSpec: pipeline/scan.yml }
+      Artifacts: { Type: CODEPIPELINE }
+      Environment: { Type: LINUX_CONTAINER, ComputeType: BUILD_GENERAL1_SMALL, Image: "aws/codebuild/amazonlinux-x86_64-standard:5.0" }
+      LogsConfig: { CloudWatchLogs: { Status: ENABLED, GroupName: !Ref BuildLogs } }
+      TimeoutInMinutes: 15
+
+  # ---- CodePipeline ----
+  PipelineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{ Effect: Allow, Principal: { Service: codepipeline.amazonaws.com }, Action: "sts:AssumeRole" }]
+      Policies:
+        - PolicyName: pipeline
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - { Effect: Allow, Action: ["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject"], Resource: !Sub "${Artifacts.Arn}/*" }
+              - { Effect: Allow, Action: ["s3:GetBucketVersioning", "s3:GetBucketAcl", "s3:GetBucketLocation"], Resource: !GetAtt Artifacts.Arn }
+              - { Effect: Allow, Action: ["codeconnections:UseConnection", "codestar-connections:UseConnection"], Resource: !Ref ConnectionArn }
+              - Effect: Allow
+                Action: ["codebuild:StartBuild", "codebuild:BatchGetBuilds"]
+                Resource: [!GetAtt LintProject.Arn, !GetAtt TestProject.Arn, !GetAtt BuildProject.Arn, !GetAtt ScanProject.Arn]
+              - Effect: Allow
+                Action: ["codedeploy:CreateDeployment", "codedeploy:GetDeployment", "codedeploy:GetApplication", "codedeploy:GetApplicationRevision", "codedeploy:RegisterApplicationRevision", "codedeploy:GetDeploymentConfig"]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:codedeploy:${AWS::Region}:${AWS::AccountId}:application:${DeployApp}"
+                  - !Sub "arn:${AWS::Partition}:codedeploy:${AWS::Region}:${AWS::AccountId}:deploymentgroup:${DeployApp}/*"
+                  - !Sub "arn:${AWS::Partition}:codedeploy:${AWS::Region}:${AWS::AccountId}:deploymentconfig:*"
+              - { Effect: Allow, Action: ["ecs:RegisterTaskDefinition", "ecs:TagResource"], Resource: "*" }
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: [!GetAtt ExecutionRole.Arn, !GetAtt TaskRole.Arn]
+                Condition: { StringEquals: { "iam:PassedToService": [ecs.amazonaws.com, ecs-tasks.amazonaws.com] } }
+  Pipeline:
+    Type: AWS::CodePipeline::Pipeline
+    Properties:
+      Name: !Ref AWS::StackName
+      PipelineType: V2
+      ExecutionMode: QUEUED
+      RoleArn: !GetAtt PipelineRole.Arn
+      ArtifactStore: { Type: S3, Location: !Ref Artifacts }
+      Stages:
+        - Name: Source
+          Actions:
+            - Name: GitHub
+              ActionTypeId: { Category: Source, Owner: AWS, Provider: CodeStarSourceConnection, Version: "1" }
+              Configuration: { ConnectionArn: !Ref ConnectionArn, FullRepositoryId: !Ref Repository, BranchName: !Ref Branch }
+              OutputArtifacts: [{ Name: Code }]
+        - Name: Quality   # same RunOrder = at the same time
+          Actions:
+            - Name: Lint
+              ActionTypeId: { Category: Build, Owner: AWS, Provider: CodeBuild, Version: "1" }
+              Configuration: { ProjectName: !Ref LintProject }
+              InputArtifacts: [{ Name: Code }]
+            - Name: UnitTest
+              ActionTypeId: { Category: Test, Owner: AWS, Provider: CodeBuild, Version: "1" }
+              Configuration: { ProjectName: !Ref TestProject }
+              InputArtifacts: [{ Name: Code }]
+        - Name: Build
+          Actions:
+            - Name: Container
+              Namespace: Image
+              ActionTypeId: { Category: Build, Owner: AWS, Provider: CodeBuild, Version: "1" }
+              Configuration: { ProjectName: !Ref BuildProject }
+              InputArtifacts: [{ Name: Code }]
+              OutputArtifacts: [{ Name: Release }]
+        - Name: Security
+          Actions:
+            - Name: Trivy
+              ActionTypeId: { Category: Test, Owner: AWS, Provider: CodeBuild, Version: "1" }
+              Configuration:
+                ProjectName: !Ref ScanProject
+                EnvironmentVariables: '[{"name":"IMAGE_URI","value":"#{Image.IMAGE_URI}"}]'
+              InputArtifacts: [{ Name: Code }]
+              OutputArtifacts: [{ Name: ScanReport }]
+        - Name: Approval
+          Actions:
+            - Name: Trainer
+              ActionTypeId: { Category: Approval, Owner: AWS, Provider: Manual, Version: "1" }
+              Configuration: { CustomData: "Image #{Image.IMAGE_TAG} lulus tes dan Trivy. Deploy?" }
+        - Name: Deploy
+          Actions:
+            - Name: BlueGreen
+              ActionTypeId: { Category: Deploy, Owner: AWS, Provider: CodeDeployToECS, Version: "1" }
+              Configuration:
+                ApplicationName: !Ref DeployApp
+                DeploymentGroupName: !Ref DeployGroup
+                TaskDefinitionTemplateArtifact: Release
+                TaskDefinitionTemplatePath: taskdef.json
+                AppSpecTemplateArtifact: Release
+                AppSpecTemplatePath: appspec.yaml
+                Image1ArtifactName: Release
+                Image1ContainerName: IMAGE1_NAME
+              InputArtifacts: [{ Name: Release }]
+
+Outputs:
+  Game: { Value: !Sub "http://${Balancer.DNSName}" }
+  NewVersion: { Description: The new version during a deployment, Value: !Sub "http://${Balancer.DNSName}:8080" }
+  PipelinePage: { Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/codesuite/codepipeline/pipelines/${Pipeline}/view" }
+  ArtifactBucket: { Value: !Ref Artifacts }

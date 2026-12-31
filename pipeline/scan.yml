@@ -1,0 +1,30 @@
+# Stage Security: Trivy (Aqua Security) looks for known vulnerabilities, secrets and mistakes in the image of the Build stage.
+# The version is fixed and the download is checked: a scanner that somebody swapped would be the worst package of all.
+# New version: take the sum of trivy_<version>_Linux-64bit.tar.gz from trivy_<version>_checksums.txt of the release.
+version: 0.2
+env:
+  shell: bash
+  variables:
+    TRIVY_VERSION: 0.77.0
+    TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+    TRIVY_DB_REPOSITORY: public.ecr.aws/aquasecurity/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2
+phases:
+  install:
+    commands:
+      - curl -fsSL -o /tmp/trivy.tar.gz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+      - echo "$TRIVY_SHA256  /tmp/trivy.tar.gz" | sha256sum -c -
+      - tar -xzf /tmp/trivy.tar.gz -C /usr/local/bin trivy
+  build:
+    commands:
+      - mkdir -p reports
+      - aws ecr get-login-password | trivy registry login --username AWS --password-stdin "${IMAGE_URI%%/*}"
+      # Everything there is, for reading
+      - trivy image --image-src remote --scanners vuln,secret --format json --output reports/trivy.json "$IMAGE_URI"
+      - trivy convert --format table --output reports/trivy.txt reports/trivy.json
+      - trivy image --image-src remote --format cyclonedx --output reports/sbom.cdx.json "$IMAGE_URI"
+      - cat reports/trivy.txt
+      # The gate: HIGH or CRITICAL with a fix available stops the pipeline. Exceptions: .trivyignore, each with its reason
+      - trivy image --image-src remote --scanners vuln,secret --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "$IMAGE_URI"
+artifacts:
+  files:
+    - reports/*
